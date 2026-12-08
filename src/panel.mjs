@@ -110,9 +110,10 @@ export class PanelApi {
   }
   async listInbounds(){const data=await this.request('panel/api/inbounds/list');
     if(!Array.isArray(data))throw new Error('پنل فهرست اینباند را به‌صورت آرایه برنگرداند.');return data;}
-  async toggleClient(email,expected){
+  async toggleClient(email,expected,verifyIdentity=null){
     const current=await this.details(email);
-    if(Boolean(current.enable)!==expected)throw new Error('وضعیت از زمان نمایش تغییر کرده است.');
+    if(current.email!==email || typeof current.enable!=='boolean' || current.enable!==expected || (verifyIdentity && !verifyIdentity(current)))throw new Error('وضعیت یا هویت حساب از زمان نمایش تغییر کرده است.');
+    if(!Number.isSafeInteger(Number(current.expiryTime)) || current.expiryTime==null)throw new Error('تاریخ انقضای حساب نامعتبر است.');
     const payload=updatePayload(current,Number(current.expiryTime));payload.enable=!expected;
     await this.request(`panel/api/clients/update/${encodeURIComponent(email)}`,payload);
   }

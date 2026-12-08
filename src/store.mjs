@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS prices (
 CREATE TABLE IF NOT EXISTS bank (id INTEGER PRIMARY KEY CHECK(id=1), card TEXT, iban TEXT, holder TEXT);
 CREATE TABLE IF NOT EXISTS client_owners (
  email TEXT PRIMARY KEY, rep_id INTEGER NOT NULL REFERENCES representatives(id), updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS bulk_suspensions (
+ email TEXT PRIMARY KEY, rep_id INTEGER NOT NULL REFERENCES representatives(id),
+ fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_bulk_suspensions_rep ON bulk_suspensions(rep_id);
 CREATE TABLE IF NOT EXISTS renewals (
  id INTEGER PRIMARY KEY AUTOINCREMENT, rep_id INTEGER NOT NULL REFERENCES representatives(id),
  email TEXT NOT NULL, plan_id INTEGER NOT NULL REFERENCES plans(id), months INTEGER NOT NULL, volume_gb INTEGER NOT NULL, old_total INTEGER NOT NULL,
@@ -191,6 +195,13 @@ INSERT OR IGNORE INTO bank(id,card,iban,holder) VALUES(1,'','','');
     this.tx(()=>{this.run(`UPDATE bank SET ${field}=? WHERE id=1`,value);this.log(actor,'bank.update',field,field==='holder'?value:'redacted');});
   }
   owner(email) {return this.one('SELECT rowid,* FROM client_owners WHERE email=?',email);}
+  bulkAccounts(repId){return this.all('SELECT email FROM client_owners WHERE rep_id=? ORDER BY email',repId);}
+  suspension(email){return this.one('SELECT * FROM bulk_suspensions WHERE email=?',email);}
+  suspensions(repId){return this.all('SELECT * FROM bulk_suspensions WHERE rep_id=? ORDER BY email',repId);}
+  markSuspension(email,repId,fingerprint){this.run('INSERT INTO bulk_suspensions(email,rep_id,fingerprint,created_at) VALUES(?,?,?,?) ON CONFLICT(email) DO NOTHING',email,repId,fingerprint,this.now());}
+  clearSuspension(email,repId){this.run('DELETE FROM bulk_suspensions WHERE email=? AND rep_id=?',email,repId);}
+  hasPendingAccount(email){return Boolean(this.one("SELECT email FROM renewals WHERE email=? AND status IN ('pending','review') UNION ALL SELECT email FROM creations WHERE email=? AND status IN ('pending','review') LIMIT 1",email,email));}
+  assertNotSuspended(email){if(this.suspension(email))throw new Error('این حساب با دستور مدیریت معلق شده است؛ ابتدا مدیریت باید آن را فعال کند.');}
   accountById(rowid){return this.one('SELECT rowid,* FROM client_owners WHERE rowid=?',rowid);}
   claim(email,repId,actor){return this.tx(()=>{
     const current=this.owner(email);
@@ -205,6 +216,7 @@ INSERT OR IGNORE INTO bank(id,card,iban,holder) VALUES(1,'','','');
     return true;
   });}
   unclaim(email,repId,actor){return this.tx(()=>{
+    this.assertNotSuspended(email);
     const existing=this.owner(email);
     if(!existing || existing.rep_id!==repId)throw new Error('این حساب در فهرست شما نیست.');
     if(this.one("SELECT id FROM renewals WHERE email=? AND status IN ('pending','review')",email))throw new Error('برای این حساب تمدید معلق وجود دارد.');
@@ -212,6 +224,7 @@ INSERT OR IGNORE INTO bank(id,card,iban,holder) VALUES(1,'','','');
     this.log(actor,'client.unpin',email,`rep=${repId}`);
   });}
   transfer(email,repId,actor){return this.tx(()=>{
+    this.assertNotSuspended(email);
     if(!this.rep(repId))throw new Error('نماینده پیدا نشد.');
     if(this.one("SELECT id FROM renewals WHERE email=? AND status IN ('pending','review')",email)) throw new Error('ابتدا تمدید معلق را تعیین تکلیف کنید.');
     this.run('INSERT INTO client_owners(email,rep_id,updated_at) VALUES (?,?,?) ON CONFLICT(email) DO UPDATE SET rep_id=excluded.rep_id,updated_at=excluded.updated_at',email,repId,this.now());
@@ -246,6 +259,7 @@ INSERT OR IGNORE INTO bank(id,card,iban,holder) VALUES(1,'','','');
   pendingOps(){return this.all("SELECT * FROM renewals WHERE status IN ('pending','review') ORDER BY id");}
   beginRenewal({repId,email,planId,months,volumeGb,oldTotal,newTotal=null,oldUsed=null,price,oldExpiry,newExpiry,actor,authorizedUnowned=false}){
     return this.tx(()=>{
+      this.assertNotSuspended(email);
       const owner=this.owner(email);
       if(owner && owner.rep_id!==repId)throw new Error('این حساب متعلق به نماینده دیگری است.');
       if(!owner && !authorizedUnowned)throw new Error('برای تمدید حساب خارج از فهرست، لینک معتبر ارسال کنید.');

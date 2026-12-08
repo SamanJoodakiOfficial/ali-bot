@@ -1,4 +1,5 @@
 import {randomBytes} from 'node:crypto';
+import {paymentWarning,runBulk} from './rep-controls.mjs';
 import {button as B,copyButton} from './telegram.mjs';
 import {money,number,short,html,dateText,parseAmount} from './utils.mjs';
 import {addMonths,renewByMonths,extractIdentity,renewalQuota,firstUseExpiry,identityFingerprint,hasIdentityFingerprint} from './resolve.mjs';
@@ -31,7 +32,7 @@ export class Bot {
     const r=this.db.rep(repId), balance=this.db.balance(repId);
     const text=`⚠️ <b>هشدار سقف بدهکاری</b>\nنماینده: ${html(r.name)}\nمانده: <b>${money(balance)}</b>\nحد هشدار: ${money(r.debt_alert)}`;
     await this.notifyOwners(text,kb([B('👤 مدیریت نماینده',`a:rep:${r.id}`)]));
-    await this.notifyRep(r,text+'\nلطفاً از بخش تسویه، واریزی خود را ثبت کنید.');
+    await this.notifyRep(r,paymentWarning(r,balance),r.active?kb([B('💳 تسویه و اعلام واریزی','r:settle')]):undefined);
   }
   async home(id){
     this.db.clearSession(id);
@@ -128,16 +129,53 @@ export class Bot {
     if(op==='rep'){
       const r=this.db.rep(n);if(!r)throw new Error('نماینده پیدا نشد.');
 
-      return this.say(id,`👤 <b>${html(r.name)}</b> #${r.id}\nTelegram ID: <code>${r.telegram_id}</code>\nوضعیت: ${r.active?'فعال':'غیرفعال'}\nمانده: <b>${money(this.db.balance(r.id))}</b>\nحد هشدار: ${r.debt_alert?money(r.debt_alert):'خاموش'}\nتعداد حساب: ${number(this.db.accountsCount(r.id))}\nنرخ هر گیگابایت در ماه: <b>${r.price_per_gb_month?money(r.price_per_gb_month):'تعریف نشده'}</b>\nحجم مجاز ساخت و تمدید: <b>${number(r.min_volume_gb)} تا ${number(r.max_volume_gb)} گیگابایت</b>`,kb(
+      return this.say(id,`👤 <b>${html(r.name)}</b> #${r.id}\nTelegram ID: <code>${r.telegram_id}</code>\nوضعیت: ${r.active?'فعال':'غیرفعال'}\nمانده: <b>${money(this.db.balance(r.id))}</b>\nحد هشدار: ${r.debt_alert?money(r.debt_alert):'خاموش'}\nتعداد حساب: ${number(this.db.accountsCount(r.id))}\nحساب‌های ثبت‌شده در تعلیق گروهی: ${number(this.db.suspensions(r.id).length)}\nنرخ هر گیگابایت در ماه: <b>${r.price_per_gb_month?money(r.price_per_gb_month):'تعریف نشده'}</b>\nحجم مجاز ساخت و تمدید: <b>${number(r.min_volume_gb)} تا ${number(r.max_volume_gb)} گیگابایت</b>`,kb(
         [B('💰 تعیین نرخ هر گیگ/ماه',`a:gigrate:${r.id}`)],
         [B('⚙️ محدودیت حجم ساخت و تمدید',`a:volumelimits:${r.id}`)],
         [B('⚠️ تنظیم حد هشدار',`a:threshold:${r.id}`),B('💬 گفت‌وگو',`a:chat:${r.id}`)],
+        [B('🔔 هشدار پرداخت صورت‌حساب',`a:billwarn:${r.id}`)],
+        [B('⛔ غیرفعال‌سازی کاربران فعال',`a:bulkoff:${r.id}`)],
+        [B('✅ فعال‌سازی مجدد کاربران',`a:bulkon:${r.id}`)],
         [B('📈 گزارش فروش',`a:salesrep:${r.id}`)],
         [B('👥 حساب‌ها',`a:accounts:${r.id}:0`),B('📒 گردش مالی',`a:ledger:${r.id}`)],
         [B('📜 تاریخچه نماینده',`a:history:${r.id}:0`)],
         [B('✏️ نام',`a:rename:${r.id}`),B(r.active?'🚫 غیرفعال':'✅ فعال',`a:toggle:${r.id}`)],
         [B('➕/➖ اصلاح مانده',`a:adjust:${r.id}`)],
         [B('⬅️ نمایندگان','a:reps')]));
+    }
+    if(['billwarn','bulkoff','bulkon'].includes(op)){
+      const r=this.db.rep(n);if(!r)throw new Error('نماینده پیدا نشد.');
+      const balance=this.db.balance(n);
+      if(op==='billwarn' && balance<=0)throw new Error('این نماینده بدهی قابل پرداخت ندارد.');
+      const token=randomBytes(8).toString('hex');
+      this.db.setSession(id,'admin.rep.control',{repId:n,op,token});
+      const body=op==='billwarn'?paymentWarning(r,balance):op==='bulkoff'?
+        `⛔ فقط حساب‌های فعال متعلق به این نماینده خاموش می‌شوند. حساب‌های ثبت‌شده: ${number(this.db.accountsCount(n))}؛ حساب‌های از قبل غیرفعال دست‌نخورده می‌مانند.`:
+        `✅ فقط حساب‌هایی که با همین عملیات گروهی معلق شده‌اند دوباره فعال می‌شوند. تعداد ثبت‌شده: ${number(this.db.suspensions(n).length)}.`;
+      return this.say(id,`<b>تأیید عملیات — ${html(r.name)}</b>\n\n${body}`,kb([B('✅ تأیید',`a:repcontrol:${n}:${token}`)],[B('❌ انصراف',`a:controlcancel:${n}:${token}`)]));
+    }
+    if(op==='controlcancel'||op==='repcontrol'){
+      const session=this.db.session(id),p=session?.payload;
+      if(session?.state!=='admin.rep.control'||p.repId!==n||p.token!==b)throw new Error('تأیید منقضی شده است؛ دوباره از منوی نماینده اقدام کنید.');
+      this.db.clearSession(id);
+      if(op==='controlcancel')return this.adminAction(id,`rep:${n}`);
+      const r=this.db.rep(n);if(!r)throw new Error('نماینده پیدا نشد.');
+      const keys=kb([B('⬅️ بازگشت به نماینده',`a:rep:${n}`)]);
+      if(p.op==='billwarn'){
+        const balance=this.db.balance(n);
+        if(balance<=0)throw new Error('بدهی نماینده تسویه شده است.');
+        try{await this.say(r.telegram_id,paymentWarning(r,balance),r.active?kb([B('💳 تسویه و اعلام واریزی','r:settle')]):undefined);}
+        catch{this.db.log(id,'debt.manual.failed',n,`balance=${balance}`);return this.say(id,'⚠️ ارسال هشدار به تلگرام ناموفق یا نامشخص بود. وضعیت دریافت را بررسی کنید.',keys);}
+        this.db.log(id,'debt.manual.sent',n,`balance=${balance}; hours=24`);
+        return this.say(id,`✅ هشدار پرداخت به مبلغ ${money(balance)} توسط ربات ارسال شد.`,keys);
+      }
+      if(!['bulkoff','bulkon'].includes(p.op))throw new Error('نوع عملیات نامعتبر است.');
+      await this.tg.answer(this.pendingCallbackId||'').catch(()=>{});
+      const result=await runBulk(this,n,p.op==='bulkon',id);
+      const title=p.op==='bulkon'?'فعال‌سازی مجدد':'غیرفعال‌سازی';
+      const report=`<b>${title} — ${html(r.name)}</b>\nموفق: ${number(result.changed)}\nبدون نیاز به تغییر: ${number(result.skipped)}\nناموفق یا نیازمند بررسی: ${number(result.failed)}${result.errors.length?'\n\n'+result.errors.map(e=>'• '+html(e)).join('\n'):''}`;
+      if(result.changed)await this.notifyRep(r,`🔔 <b>اطلاعیه سیستمی ربات</b>\n${number(result.changed)} حساب از اشتراک‌های شما ${p.op==='bulkon'?'فعال':'غیرفعال'} شد.${p.op==='bulkoff'?'\nمانده حساب: '+money(this.db.balance(n)):''}`);
+      return this.say(id,report,keys);
     }
     if(op==='gigrate')return this.prompt(id,'rep.gigrate','قیمت یک گیگابایت برای یک ماه را به تومان وارد کنید. مثال: ۵۰۰۰؛ فروش ۲۰ گیگ یک‌ماهه = ۱۰۰,۰۰۰ تومان. مقدار ۰ یعنی ممنوعیت فروش.',{repId:n});
     if(op==='volumelimits'){
@@ -329,6 +367,7 @@ https://sub.example.com:2096/random-path/
     if(op==='toggle'){
       const row=this.db.accountById(n),email=row?.email,owner=email?this.db.owner(email):null;
       if(owner?.rep_id!==r.id)throw new Error('این حساب متعلق به شما نیست.');
+      this.db.assertNotSuspended(email);
       const c=await this.panel.details(email);if(this.db.pendingOps().some(o=>o.email===email)||this.db.pendingCreations().some(o=>o.email===email))throw new Error('عملیات مالی معلق است.');
       await this.panel.toggleClient(email,Boolean(c.enable));
       this.db.log(id,'client.toggle',email,c.enable?'disabled':'enabled');
@@ -533,6 +572,7 @@ ${registered}
   durationButtons(prefix){return kb([B('✅ تأیید یک ماه',`${prefix}:1`)],back());}
   subscriptionBase(){const fromDb=this.db.meta('subscription_base');return fromDb===undefined?this.cfg.subscriptionBase||'':fromDb;}
   async chooseRenewal(chat,rep,client,{allowUnowned=false,proofKind='',proofHash=''}={}){
+    this.db.assertNotSuspended(client.email);
     const owner=this.db.owner(client.email);
     if(owner && owner.rep_id!==rep.id)throw new Error('این حساب متعلق به نماینده دیگری است.');
     if(!owner && (!allowUnowned || !hasIdentityFingerprint(client,proofKind,proofHash)))
@@ -620,7 +660,8 @@ ${owner?'📌 در فهرست شما':'📎 تمدید بدون افزودن ب�
   async input(id,role,s,message){
     const raw=String(message.text||'').trim(),{state,payload:p}=s;
     // Recheck role on every state transition; stale owner sessions never grant access.
-    if(((state.startsWith('rep.') && state!=='rep.message')||state.startsWith('plan.')||state.startsWith('bank.')||state.startsWith('adjust.')||state.startsWith('transfer.')||state==='admin.message'||state==='admin.close.reason'||state.startsWith('admin.broadcast'))&&role!=='owner')throw new Error('فقط مدیر مجاز است.');
+    if(((state.startsWith('rep.') && state!=='rep.message')||state.startsWith('plan.')||state.startsWith('bank.')||state.startsWith('adjust.')||state.startsWith('transfer.')||state==='admin.message'||state==='admin.close.reason'||state.startsWith('admin.broadcast')||state==='admin.rep.control')&&role!=='owner')throw new Error('فقط مدیر مجاز است.');
+    if(state==='admin.rep.control')return this.say(id,'از دکمه تأیید یا انصراف در پیام قبلی استفاده کنید.');
     if(state.startsWith('plan.')||state==='rep.rate')throw new Error('پلن‌های ثابت حذف شده‌اند؛ از فروش یک‌ماهه با حجم دلخواه استفاده کنید.');
     if(state==='rep.id'){
       if(!/^\d{5,20}$/.test(raw))throw new Error('شناسه تلگرام عددی وارد کنید.');
@@ -854,6 +895,7 @@ ${owner?'📌 قبلاً در فهرست شما ثبت شده است.':'برای
     return '⚠️ مشخصات حساب در پنل با درخواست برابر نیست. مدیر باید آن را دستی بررسی کند؛ بدهی ثبت نشد.';
   }
   async performRenewal(chat,rep,q){
+    this.db.assertNotSuspended(q.email);
     if(q.months!==1)throw new Error('تمدید فقط یک‌ماهه است.');
     if(this.db.customPrice(rep.id,q.volumeGb,q.months)!==q.price)throw new Error('نرخ تغییر کرده؛ تمدید را از ابتدا انجام دهید.');
     if(Date.now()-q.at>600000)throw new Error('پیش‌نمایش منقضی شده است.');
